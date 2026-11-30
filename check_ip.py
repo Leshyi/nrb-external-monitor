@@ -12,7 +12,9 @@ from pathlib import Path
 TARGET = "103.231.179.50"
 HOSTNAME = "nrb.reabd.ru"
 PORT = 123
-TIMEOUT = 5
+TIMEOUT = 10
+RETRIES = 3
+RETRY_DELAY = 2
 
 STATE_FILE = Path("state.json")
 REPEAT_ALERT_SECONDS = 600
@@ -26,43 +28,56 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+
 def check_ntp():
     request = bytearray(48)
     request[0] = 0x23
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(TIMEOUT)
-            started = time.monotonic()
-            sock.sendto(request, (TARGET, PORT))
-            response, address = sock.recvfrom(512)
-            elapsed = round((time.monotonic() - started) * 1000)
+    errors = []
 
-        if len(response) < 48:
-            return False, "Invalid NTP packet"
+    for attempt in range(1, RETRIES + 1):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(TIMEOUT)
+                started = time.monotonic()
+                sock.sendto(request, (TARGET, PORT))
+                response, address = sock.recvfrom(512)
+                elapsed = round((time.monotonic() - started) * 1000)
 
-        mode = response[0] & 0x07
-        stratum = response[1]
+            if len(response) < 48:
+                return False, "Invalid NTP packet"
 
-        if mode != 4:
-            return False, f"Invalid server mode: {mode}"
+            mode = response[0] & 0x07
+            stratum = response[1]
 
-        if stratum == 0:
-            return False, "NTP server returned Kiss-o'-Death"
+            if mode != 4:
+                return False, f"Invalid server mode: {mode}"
 
-        if stratum > 15:
-            return False, f"Invalid stratum: {stratum}"
+            if stratum == 0:
+                return False, "NTP server returned Kiss-o'-Death"
 
-        return True, (
-            f"Valid NTP response from {address[0]}; "
-            f"Stratum {stratum}; {elapsed} ms"
-        )
+            if stratum > 15:
+                return False, f"Invalid stratum: {stratum}"
 
-    except socket.timeout:
-        return False, "UDP timeout: no NTP response"
+            return True, (
+                f"Valid NTP response from {address[0]}; "
+                f"Stratum {stratum}; {elapsed} ms; "
+                f"Attempt {attempt}/{RETRIES}"
+            )
 
-    except OSError as error:
-        return False, f"Network error: {error}"
+        except socket.timeout:
+            errors.append(f"Attempt {attempt}: timeout")
+        except OSError as error:
+            errors.append(f"Attempt {attempt}: {error}")
+
+        if attempt < RETRIES:
+            time.sleep(RETRY_DELAY)
+
+    return False, (
+        f"No NTP response after {RETRIES} attempts "
+        f"({TIMEOUT}s timeout each). "
+        + "; ".join(errors)
+    )
 
 
 def send_email(subject, body):
